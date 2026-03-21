@@ -237,13 +237,8 @@ async function processTelegramMessage(msg) {
   if (text === "/start") {
     pendingHomeSetup.set(telegram_user_id, { stage: "awaiting_home_location" });
 
-    await sendTelegramMessage(
-      chatId,
-      "Setting up your account..."
-    );
-
+    await sendTelegramMessage(chatId, "Setting up your account...");
     await sleep(300);
-
     await sendTelegramMessage(
       chatId,
       "Account linked successfully.\n\nNext, send your home or destination location pin from Telegram so I can save it for map guidance."
@@ -300,20 +295,32 @@ async function processTelegramMessage(msg) {
 
 app.post("/telegram/webhook", async (req, res) => {
   const msg = req.body?.message;
-
-  // Acknowledge Telegram immediately
   res.sendStatus(200);
 
-  if (!msg || !msg.from) {
-    return;
-  }
+  if (!msg || !msg.from) return;
 
   processTelegramMessage(msg).catch((error) => {
     console.error("Webhook async error:", error);
   });
 });
 
-app.post("/api/events/departure", async (req, res) => {
+function validateEventPayload(body) {
+  const {
+    telegram_user_id,
+    lot_id,
+    event_type,
+    timestamp,
+    source
+  } = body;
+
+  if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
+    return "Missing required fields";
+  }
+
+  return null;
+}
+
+async function handleEventLogging(req, res, label) {
   try {
     const {
       telegram_user_id,
@@ -327,11 +334,9 @@ app.post("/api/events/departure", async (req, res) => {
       notes
     } = req.body;
 
-    if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
-      return res.status(400).json({
-        ok: false,
-        error: "Missing required fields"
-      });
+    const validationError = validateEventPayload(req.body);
+    if (validationError) {
+      return res.status(400).json({ ok: false, error: validationError });
     }
 
     await appendEventToSheet({
@@ -350,7 +355,7 @@ app.post("/api/events/departure", async (req, res) => {
 
     const message =
       `[LotPulse]\n` +
-      `Departure confirmed\n` +
+      `${label}\n` +
       `User: ${telegram_user_id}\n` +
       `Lot_ID: ${lot_id}\n` +
       `Predicted_Lot_ID: ${predicted_lot_id || "-"}\n` +
@@ -371,7 +376,7 @@ app.post("/api/events/departure", async (req, res) => {
       telegram: telegramData
     });
   } catch (error) {
-    console.error("Departure API error:", error);
+    console.error(`${label} API error:`, error);
 
     return res.status(500).json({
       ok: false,
@@ -379,74 +384,18 @@ app.post("/api/events/departure", async (req, res) => {
       stack: error.stack
     });
   }
+}
+
+app.post("/api/events/arrival-plan", async (req, res) => {
+  return handleEventLogging(req, res, "Inbound planned");
 });
 
 app.post("/api/events/arrival", async (req, res) => {
-  try {
-    const {
-      telegram_user_id,
-      lot_id,
-      predicted_lot_id,
-      user_lat,
-      user_lng,
-      event_type,
-      timestamp,
-      source,
-      notes
-    } = req.body;
+  return handleEventLogging(req, res, "Arrival confirmed");
+});
 
-    if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
-      return res.status(400).json({
-        ok: false,
-        error: "Missing required fields"
-      });
-    }
-
-    await appendEventToSheet({
-      telegram_user_id,
-      event_type,
-      lot_id,
-      predicted_lot_id,
-      user_lat,
-      user_lng,
-      source,
-      notes,
-      timestamp
-    });
-
-    const confirmed = predicted_lot_id && String(predicted_lot_id) === String(lot_id) ? 1 : 0;
-
-    const message =
-      `[LotPulse]\n` +
-      `Arrival confirmed\n` +
-      `User: ${telegram_user_id}\n` +
-      `Lot_ID: ${lot_id}\n` +
-      `Predicted_Lot_ID: ${predicted_lot_id || "-"}\n` +
-      `Confirmed: ${confirmed}\n` +
-      `Time: ${timestamp}\n` +
-      `Source: ${source}`;
-
-    let telegramData = null;
-
-    if (TELEGRAM_CHAT_ID) {
-      telegramData = await sendTelegramMessage(TELEGRAM_CHAT_ID, message);
-    }
-
-    return res.json({
-      ok: true,
-      logged: true,
-      confirmed,
-      telegram: telegramData
-    });
-  } catch (error) {
-    console.error("Arrival API error:", error);
-
-    return res.status(500).json({
-      ok: false,
-      error: error.message,
-      stack: error.stack
-    });
-  }
+app.post("/api/events/departure", async (req, res) => {
+  return handleEventLogging(req, res, "Departure confirmed");
 });
 
 app.listen(PORT, () => {
