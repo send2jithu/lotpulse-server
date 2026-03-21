@@ -12,11 +12,17 @@ const SHEET_WEBAPP_URL = process.env.SHEET_WEBAPP_URL;
 
 app.use(express.json());
 
+const pendingHomeSetup = new Map();
+
 app.get("/", (req, res) => {
   res.send("LotPulse server is running");
 });
 
-async function sendTelegramMessage(chatId, text) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendTelegramMessage(chatId, text, extra = {}) {
   if (!TELEGRAM_BOT_TOKEN) {
     throw new Error("TELEGRAM_BOT_TOKEN is not set");
   }
@@ -30,7 +36,8 @@ async function sendTelegramMessage(chatId, text) {
     },
     body: JSON.stringify({
       chat_id: chatId,
-      text
+      text,
+      ...extra
     })
   });
 
@@ -96,6 +103,30 @@ async function upsertUserToSheet({ telegram_user_id, telegram_username, display_
   });
 }
 
+async function setHomeLocationInSheet({ telegram_user_id, home_lat, home_lng }) {
+  return callSheet({
+    action: "set_home_location",
+    telegram_user_id,
+    home_lat,
+    home_lng
+  });
+}
+
+async function setHomeLabelInSheet({ telegram_user_id, home_label }) {
+  return callSheet({
+    action: "set_home_label",
+    telegram_user_id,
+    home_label
+  });
+}
+
+async function getUserHomeFromSheet({ telegram_user_id }) {
+  return callSheet({
+    action: "get_user_home",
+    telegram_user_id
+  });
+}
+
 async function appendEventToSheet({
   telegram_user_id,
   event_type,
@@ -121,44 +152,165 @@ async function appendEventToSheet({
   });
 }
 
-app.post("/telegram/webhook", async (req, res) => {
-  try {
-    const msg = req.body?.message;
+function buildMapUrl({ telegram_user_id, home_lat, home_lng, home_label }) {
+  const url = new URL("https://send2jithu.github.io/lotpulse-map/");
+  url.searchParams.set("telegram_user_id", telegram_user_id);
 
-    if (!msg || !msg.from) {
-      return res.sendStatus(200);
-    }
+  if (home_lat) url.searchParams.set("home_lat", home_lat);
+  if (home_lng) url.searchParams.set("home_lng", home_lng);
+  if (home_label) url.searchParams.set("home_label", home_label);
 
-    const user = msg.from;
-    const text = msg.text || "";
+  return url.toString();
+}
 
-    const telegram_user_id = String(user.id);
-    const telegram_username = user.username || "";
-    const display_name =
-      [user.first_name, user.last_name].filter(Boolean).join(" ") ||
-      telegram_username ||
-      `User ${telegram_user_id}`;
+async function processTelegramMessage(msg) {
+  const user = msg.from;
+  const chatId = user.id;
+  const text = (msg.text || "").trim();
 
-    upsertUserToSheet({
+  const telegram_user_id = String(user.id);
+  const telegram_username = user.username || "";
+  const display_name =
+    [user.first_name, user.last_name].filter(Boolean).join(" ") ||
+    telegram_username ||
+    `User ${telegram_user_id}`;
+
+  await upsertUserToSheet({
+    telegram_user_id,
+    telegram_username,
+    display_name
+  });
+
+  const setupState = pendingHomeSetup.get(telegram_user_id);
+
+  if (msg.location) {
+    const lat = msg.location.latitude;
+    const lng = msg.location.longitude;
+
+    await setHomeLocationInSheet({
       telegram_user_id,
-      telegram_username,
-      display_name
-    }).catch((error) => {
-      console.error("Sheet upsert failed:", error);
+      home_lat: lat,
+      home_lng: lng
     });
 
-    if (text.startsWith("/start")) {
-      await sendTelegramMessage(
-        user.id,
-        "Welcome to LotPulse.\nYour account has been linked successfully."
-      );
-    }
+    pendingHomeSetup.set(telegram_user_id, { stage: "awaiting_home_label" });
 
-    return res.sendStatus(200);
-  } catch (error) {
-    console.error("Webhook error:", error);
-    return res.sendStatus(200);
+    await sendTelegramMessage(
+      chatId,
+      "Home location saved. Now send a short label for this place, for example: Home, Building 12, or Spain Cluster."
+    );
+
+    return;
   }
+
+  if (setupState?.stage === "awaiting_home_label" && text && !text.startsWith("/")) {
+    await setHomeLabelInSheet({
+      telegram_user_id,
+      home_label: text
+    });
+
+    pendingHomeSetup.delete(telegram_user_id);
+
+    const homeData = await getUserHomeFromSheet({ telegram_user_id });
+    const mapUrl = buildMapUrl({
+      telegram_user_id,
+      home_lat: homeData.home_lat,
+      home_lng: homeData.home_lng,
+      home_label: homeData.home_label
+    });
+
+    await sendTelegramMessage(
+      chatId,
+      `Setup complete. Your home label is saved as "${text}". Use the button below to open the map.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "Open Map", url: mapUrl }]
+          ]
+        }
+      }
+    );
+
+    return;
+  }
+
+  if (text === "/start") {
+    pendingHomeSetup.set(telegram_user_id, { stage: "awaiting_home_location" });
+
+    await sendTelegramMessage(
+      chatId,
+      "Setting up your account..."
+    );
+
+    await sleep(300);
+
+    await sendTelegramMessage(
+      chatId,
+      "Account linked successfully.\n\nNext, send your home or destination location pin from Telegram so I can save it for map guidance."
+    );
+
+    return;
+  }
+
+  if (text === "/map") {
+    const homeData = await getUserHomeFromSheet({ telegram_user_id });
+    const mapUrl = buildMapUrl({
+      telegram_user_id,
+      home_lat: homeData.home_lat,
+      home_lng: homeData.home_lng,
+      home_label: homeData.home_label
+    });
+
+    await sendTelegramMessage(
+      chatId,
+      "Open the map using the button below.",
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: "Open Map", url: mapUrl }]
+          ]
+        }
+      }
+    );
+
+    return;
+  }
+
+  if (text === "/help") {
+    await sendTelegramMessage(
+      chatId,
+      "Commands:\n/start - Start onboarding\n/map - Open planning map\n/help - Show help"
+    );
+    return;
+  }
+
+  if (setupState?.stage === "awaiting_home_location") {
+    await sendTelegramMessage(
+      chatId,
+      "Please send a Telegram location pin first so I can save your home or destination location."
+    );
+    return;
+  }
+
+  await sendTelegramMessage(
+    chatId,
+    "Use /map to open the planning map or /start to restart onboarding."
+  );
+}
+
+app.post("/telegram/webhook", async (req, res) => {
+  const msg = req.body?.message;
+
+  // Acknowledge Telegram immediately
+  res.sendStatus(200);
+
+  if (!msg || !msg.from) {
+    return;
+  }
+
+  processTelegramMessage(msg).catch((error) => {
+    console.error("Webhook async error:", error);
+  });
 });
 
 app.post("/api/events/departure", async (req, res) => {
