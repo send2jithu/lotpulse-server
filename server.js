@@ -1,6 +1,7 @@
 import express from "express";
 import dotenv from "dotenv";
 import cors from "cors";
+import crypto from "crypto";
 
 dotenv.config();
 
@@ -10,6 +11,9 @@ const PORT = process.env.PORT || 3000;
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const SHEET_WEBAPP_URL = process.env.SHEET_WEBAPP_URL;
+const ACTIVITY_LOG_CSV_URL = process.env.ACTIVITY_LOG_CSV_URL;
+const LOTS_MASTER_CSV_URL = process.env.LOTS_MASTER_CSV_URL;
+const USER_REF_SECRET = process.env.USER_REF_SECRET || TELEGRAM_BOT_TOKEN || "lotpulse-default-secret";
 
 app.use(cors());
 app.use(express.json());
@@ -20,8 +24,84 @@ app.get("/", (req, res) => {
   res.send("LotPulse server is running");
 });
 
+app.get("/webhook", (req, res) => {
+  res.send("LotPulse webhook route is reachable");
+});
+
+app.get("/telegram/webhook", (req, res) => {
+  res.send("LotPulse Telegram webhook route is reachable");
+});
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function base64UrlEncode(input) {
+  return Buffer.from(input)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function base64UrlDecode(input) {
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((input.length + 3) % 4);
+  return Buffer.from(padded, "base64").toString("utf8");
+}
+
+function signValue(value) {
+  return crypto
+    .createHmac("sha256", USER_REF_SECRET)
+    .update(value)
+    .digest("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function generateUserRef(telegramUserId) {
+  const payload = JSON.stringify({
+    telegram_user_id: String(telegramUserId),
+    iat: Date.now()
+  });
+
+  const encodedPayload = base64UrlEncode(payload);
+  const signature = signValue(encodedPayload);
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifyUserRef(userRef) {
+  if (!userRef || typeof userRef !== "string" || !userRef.includes(".")) {
+    throw new Error("Invalid user_ref");
+  }
+
+  const [encodedPayload, signature] = userRef.split(".");
+  const expected = signValue(encodedPayload);
+
+  if (signature !== expected) {
+    throw new Error("Invalid user_ref signature");
+  }
+
+  const payload = JSON.parse(base64UrlDecode(encodedPayload));
+  const telegramUserId = String(payload.telegram_user_id || "").trim();
+
+  if (!telegramUserId) {
+    throw new Error("user_ref payload is missing telegram_user_id");
+  }
+
+  return telegramUserId;
+}
+
+function resolveTelegramUserId(input = {}) {
+  if (input.telegram_user_id) {
+    return String(input.telegram_user_id).trim();
+  }
+
+  if (input.user_ref) {
+    return verifyUserRef(String(input.user_ref).trim());
+  }
+
+  throw new Error("telegram_user_id or user_ref is required");
 }
 
 async function sendTelegramMessage(chatId, text, extra = {}) {
@@ -156,13 +236,110 @@ async function appendEventToSheet({
 
 function buildMapUrl({ telegram_user_id, home_lat, home_lng, home_label }) {
   const url = new URL("https://send2jithu.github.io/lotpulse-map/");
-  url.searchParams.set("telegram_user_id", telegram_user_id);
+  url.searchParams.set("user_ref", generateUserRef(telegram_user_id));
 
   if (home_lat) url.searchParams.set("home_lat", home_lat);
   if (home_lng) url.searchParams.set("home_lng", home_lng);
   if (home_label) url.searchParams.set("home_label", home_label);
 
   return url.toString();
+}
+
+function parseCsvLine(line) {
+  const result = [];
+  let current = "";
+  let insideQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    const nextChar = line[i + 1];
+
+    if (char === '"' && insideQuotes && nextChar === '"') {
+      current += '"';
+      i++;
+    } else if (char === '"') {
+      insideQuotes = !insideQuotes;
+    } else if (char === "," && !insideQuotes) {
+      result.push(current);
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+
+  result.push(current);
+  return result;
+}
+
+function parseCsv(text) {
+  const lines = text.trim().split(/\r?\n/).filter(Boolean);
+  if (!lines.length) return [];
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim());
+
+  return lines.slice(1).map((line) => {
+    const values = parseCsvLine(line);
+    const row = {};
+    headers.forEach((header, index) => {
+      row[header] = (values[index] || "").trim();
+    });
+    return row;
+  });
+}
+
+async function getLatestPlanForUser(telegramUserId) {
+  if (!ACTIVITY_LOG_CSV_URL) {
+    throw new Error("ACTIVITY_LOG_CSV_URL is not set");
+  }
+
+  if (!LOTS_MASTER_CSV_URL) {
+    throw new Error("LOTS_MASTER_CSV_URL is not set");
+  }
+
+  const [activityRes, lotsRes] = await Promise.all([
+    fetch(ACTIVITY_LOG_CSV_URL),
+    fetch(LOTS_MASTER_CSV_URL)
+  ]);
+
+  if (!activityRes.ok) {
+    throw new Error(`Failed to load activity log CSV: ${activityRes.status}`);
+  }
+
+  if (!lotsRes.ok) {
+    throw new Error(`Failed to load lots master CSV: ${lotsRes.status}`);
+  }
+
+  const [activityCsv, lotsCsv] = await Promise.all([
+    activityRes.text(),
+    lotsRes.text()
+  ]);
+
+  const activityRows = parseCsv(activityCsv);
+  const lotRows = parseCsv(lotsCsv);
+
+  const latestPlan = activityRows
+    .filter((row) =>
+      String(row.Telegram_User_ID).trim() === String(telegramUserId).trim() &&
+      String(row.Event_Type).trim() === "inbound_planned"
+    )
+    .sort((a, b) => new Date(b.Timestamp) - new Date(a.Timestamp))[0];
+
+  if (!latestPlan) {
+    return null;
+  }
+
+  const lot = lotRows.find(
+    (row) => String(row.Lot_ID).trim() === String(latestPlan.Lot_ID).trim()
+  );
+
+  return {
+    telegram_user_id: telegramUserId,
+    user_ref: generateUserRef(telegramUserId),
+    lot_id: latestPlan.Lot_ID,
+    lot_name: lot?.Lot_Name || `Lot ${latestPlan.Lot_ID}`,
+    predicted_lot_id: latestPlan.Predicted_Lot_ID || latestPlan.Lot_ID,
+    timestamp: latestPlan.Timestamp
+  };
 }
 
 async function processTelegramMessage(msg) {
@@ -307,16 +484,16 @@ app.post("/telegram/webhook", async (req, res) => {
 });
 
 function validateEventPayload(body) {
-  const {
-    telegram_user_id,
-    lot_id,
-    event_type,
-    timestamp,
-    source
-  } = body;
+  const { lot_id, event_type, timestamp, source } = body;
 
-  if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
+  if (!lot_id || !event_type || !timestamp || !source) {
     return "Missing required fields";
+  }
+
+  try {
+    resolveTelegramUserId(body);
+  } catch (error) {
+    return error.message;
   }
 
   return null;
@@ -325,7 +502,6 @@ function validateEventPayload(body) {
 async function handleEventLogging(req, res, label) {
   try {
     const {
-      telegram_user_id,
       lot_id,
       predicted_lot_id,
       user_lat,
@@ -340,6 +516,8 @@ async function handleEventLogging(req, res, label) {
     if (validationError) {
       return res.status(400).json({ ok: false, error: validationError });
     }
+
+    const telegram_user_id = resolveTelegramUserId(req.body);
 
     await appendEventToSheet({
       telegram_user_id,
@@ -388,6 +566,62 @@ async function handleEventLogging(req, res, label) {
     });
   }
 }
+
+app.get("/api/users/latest-plan", async (req, res) => {
+  try {
+    const telegram_user_id = resolveTelegramUserId(req.query);
+    const latestPlan = await getLatestPlanForUser(telegram_user_id);
+
+    if (!latestPlan) {
+      return res.status(404).json({
+        ok: false,
+        error: "No inbound_planned event found"
+      });
+    }
+
+    return res.json({
+      ok: true,
+      ...latestPlan
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: error.message
+    });
+  }
+});
+
+app.get("/api/users/:telegram_user_id/latest-plan", async (req, res) => {
+  try {
+    const telegram_user_id = String(req.params.telegram_user_id || "").trim();
+
+    if (!telegram_user_id) {
+      return res.status(400).json({
+        ok: false,
+        error: "telegram_user_id is required"
+      });
+    }
+
+    const latestPlan = await getLatestPlanForUser(telegram_user_id);
+
+    if (!latestPlan) {
+      return res.status(404).json({
+        ok: false,
+        error: "No inbound_planned event found"
+      });
+    }
+
+    return res.json({
+      ok: true,
+      ...latestPlan
+    });
+  } catch (error) {
+    return res.status(500).json({
+      ok: false,
+      error: error.message
+    });
+  }
+});
 
 app.post("/api/events/arrival-plan", async (req, res) => {
   return handleEventLogging(req, res, "Inbound planned");
