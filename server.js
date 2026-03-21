@@ -45,8 +45,9 @@ function base64UrlEncode(input) {
 }
 
 function base64UrlDecode(input) {
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((input.length + 3) % 4);
-  return Buffer.from(padded, "base64").toString("utf8");
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padding = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + padding, "base64").toString("utf8");
 }
 
 function signValue(value) {
@@ -67,6 +68,7 @@ function generateUserRef(telegramUserId) {
 
   const encodedPayload = base64UrlEncode(payload);
   const signature = signValue(encodedPayload);
+
   return `${encodedPayload}.${signature}`;
 }
 
@@ -76,9 +78,9 @@ function verifyUserRef(userRef) {
   }
 
   const [encodedPayload, signature] = userRef.split(".");
-  const expected = signValue(encodedPayload);
+  const expectedSignature = signValue(encodedPayload);
 
-  if (signature !== expected) {
+  if (signature !== expectedSignature) {
     throw new Error("Invalid user_ref signature");
   }
 
@@ -245,6 +247,13 @@ function buildMapUrl({ telegram_user_id, home_lat, home_lng, home_label }) {
   return url.toString();
 }
 
+function buildSetupUrl({ telegram_user_id }) {
+  const url = new URL("https://send2jithu.github.io/lotpulse-map/setup.html");
+  url.searchParams.set("user_ref", generateUserRef(telegram_user_id));
+  url.searchParams.set("shortcut_name", "LotPulse Setup");
+  return url.toString();
+}
+
 function parseCsvLine(line) {
   const result = [];
   let current = "";
@@ -318,9 +327,10 @@ async function getLatestPlanForUser(telegramUserId) {
   const lotRows = parseCsv(lotsCsv);
 
   const latestPlan = activityRows
-    .filter((row) =>
-      String(row.Telegram_User_ID).trim() === String(telegramUserId).trim() &&
-      String(row.Event_Type).trim() === "inbound_planned"
+    .filter(
+      (row) =>
+        String(row.Telegram_User_ID).trim() === String(telegramUserId).trim() &&
+        String(row.Event_Type).trim() === "inbound_planned"
     )
     .sort((a, b) => new Date(b.Timestamp) - new Date(a.Timestamp))[0];
 
@@ -398,13 +408,16 @@ async function processTelegramMessage(msg) {
       home_label: homeData.home_label
     });
 
+    const setupUrl = buildSetupUrl({ telegram_user_id });
+
     await sendTelegramMessage(
       chatId,
-      `Setup complete. Your home label is saved as "${text}". Use the button below to open the map.`,
+      `Setup complete. Your home label is saved as "${text}".`,
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "Open Map", url: mapUrl }]
+            [{ text: "Open Map", url: mapUrl }],
+            [{ text: "Link Shortcuts", url: setupUrl }]
           ]
         }
       }
@@ -435,17 +448,11 @@ async function processTelegramMessage(msg) {
       home_label: homeData.home_label
     });
 
-    await sendTelegramMessage(
-      chatId,
-      "Open the map using the button below.",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "Open Map", url: mapUrl }]
-          ]
-        }
+    await sendTelegramMessage(chatId, "Open the map using the button below.", {
+      reply_markup: {
+        inline_keyboard: [[{ text: "Open Map", url: mapUrl }]]
       }
-    );
+    });
 
     return;
   }
