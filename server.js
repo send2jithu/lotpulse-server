@@ -50,17 +50,18 @@ async function sendTelegramMessage(chatId, text) {
   return data;
 }
 
-async function upsertUserToSheet({ telegram_user_id, telegram_username, display_name }) {
+async function callSheet(params) {
   if (!SHEET_WEBAPP_URL) {
     throw new Error("SHEET_WEBAPP_URL is not set");
   }
 
   const url = new URL(SHEET_WEBAPP_URL);
-  url.searchParams.set("action", "upsert_user");
-  url.searchParams.set("telegram_user_id", telegram_user_id);
-  url.searchParams.set("telegram_username", telegram_username || "");
-  url.searchParams.set("display_name", display_name || "");
-  url.searchParams.set("now", new Date().toISOString());
+
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null) {
+      url.searchParams.set(key, String(value));
+    }
+  });
 
   const response = await fetch(url.toString(), {
     method: "GET",
@@ -79,10 +80,45 @@ async function upsertUserToSheet({ telegram_user_id, telegram_username, display_
   }
 
   if (!data.ok) {
-    throw new Error(data.error || "Failed to upsert user in sheet");
+    throw new Error(data.error || "Apps Script call failed");
   }
 
   return data;
+}
+
+async function upsertUserToSheet({ telegram_user_id, telegram_username, display_name }) {
+  return callSheet({
+    action: "upsert_user",
+    telegram_user_id,
+    telegram_username: telegram_username || "",
+    display_name: display_name || "",
+    now: new Date().toISOString()
+  });
+}
+
+async function appendEventToSheet({
+  telegram_user_id,
+  event_type,
+  lot_id,
+  predicted_lot_id,
+  user_lat,
+  user_lng,
+  source,
+  notes,
+  timestamp
+}) {
+  return callSheet({
+    action: "append_event",
+    telegram_user_id,
+    event_type,
+    lot_id,
+    predicted_lot_id: predicted_lot_id || "",
+    user_lat: user_lat || "",
+    user_lng: user_lng || "",
+    source: source || "",
+    notes: notes || "",
+    timestamp: timestamp || new Date().toISOString()
+  });
 }
 
 app.post("/telegram/webhook", async (req, res) => {
@@ -130,10 +166,13 @@ app.post("/api/events/departure", async (req, res) => {
     const {
       telegram_user_id,
       lot_id,
-      lot_name,
+      predicted_lot_id,
+      user_lat,
+      user_lng,
       event_type,
       timestamp,
-      source
+      source,
+      notes
     } = req.body;
 
     if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
@@ -143,11 +182,27 @@ app.post("/api/events/departure", async (req, res) => {
       });
     }
 
+    await appendEventToSheet({
+      telegram_user_id,
+      event_type,
+      lot_id,
+      predicted_lot_id,
+      user_lat,
+      user_lng,
+      source,
+      notes,
+      timestamp
+    });
+
+    const confirmed = predicted_lot_id && String(predicted_lot_id) === String(lot_id) ? 1 : 0;
+
     const message =
       `[LotPulse]\n` +
       `Departure confirmed\n` +
       `User: ${telegram_user_id}\n` +
-      `Lot: ${lot_name || lot_id}\n` +
+      `Lot_ID: ${lot_id}\n` +
+      `Predicted_Lot_ID: ${predicted_lot_id || "-"}\n` +
+      `Confirmed: ${confirmed}\n` +
       `Time: ${timestamp}\n` +
       `Source: ${source}`;
 
@@ -160,10 +215,79 @@ app.post("/api/events/departure", async (req, res) => {
     return res.json({
       ok: true,
       logged: true,
+      confirmed,
       telegram: telegramData
     });
   } catch (error) {
     console.error("Departure API error:", error);
+
+    return res.status(500).json({
+      ok: false,
+      error: error.message,
+      stack: error.stack
+    });
+  }
+});
+
+app.post("/api/events/arrival", async (req, res) => {
+  try {
+    const {
+      telegram_user_id,
+      lot_id,
+      predicted_lot_id,
+      user_lat,
+      user_lng,
+      event_type,
+      timestamp,
+      source,
+      notes
+    } = req.body;
+
+    if (!telegram_user_id || !lot_id || !event_type || !timestamp || !source) {
+      return res.status(400).json({
+        ok: false,
+        error: "Missing required fields"
+      });
+    }
+
+    await appendEventToSheet({
+      telegram_user_id,
+      event_type,
+      lot_id,
+      predicted_lot_id,
+      user_lat,
+      user_lng,
+      source,
+      notes,
+      timestamp
+    });
+
+    const confirmed = predicted_lot_id && String(predicted_lot_id) === String(lot_id) ? 1 : 0;
+
+    const message =
+      `[LotPulse]\n` +
+      `Arrival confirmed\n` +
+      `User: ${telegram_user_id}\n` +
+      `Lot_ID: ${lot_id}\n` +
+      `Predicted_Lot_ID: ${predicted_lot_id || "-"}\n` +
+      `Confirmed: ${confirmed}\n` +
+      `Time: ${timestamp}\n` +
+      `Source: ${source}`;
+
+    let telegramData = null;
+
+    if (TELEGRAM_CHAT_ID) {
+      telegramData = await sendTelegramMessage(TELEGRAM_CHAT_ID, message);
+    }
+
+    return res.json({
+      ok: true,
+      logged: true,
+      confirmed,
+      telegram: telegramData
+    });
+  } catch (error) {
+    console.error("Arrival API error:", error);
 
     return res.status(500).json({
       ok: false,
