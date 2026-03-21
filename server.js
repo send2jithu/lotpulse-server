@@ -1,5 +1,6 @@
 import express from "express";
 import dotenv from "dotenv";
+import cors from "cors";
 
 dotenv.config();
 
@@ -10,6 +11,7 @@ const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const SHEET_WEBAPP_URL = process.env.SHEET_WEBAPP_URL;
 
+app.use(cors());
 app.use(express.json());
 
 const pendingHomeSetup = new Map();
@@ -351,7 +353,8 @@ async function handleEventLogging(req, res, label) {
       timestamp
     });
 
-    const confirmed = predicted_lot_id && String(predicted_lot_id) === String(lot_id) ? 1 : 0;
+    const confirmed =
+      predicted_lot_id && String(predicted_lot_id) === String(lot_id) ? 1 : 0;
 
     const message =
       `[LotPulse]\n` +
