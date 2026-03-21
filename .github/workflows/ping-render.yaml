@@ -1,0 +1,16 @@
+name: Keep Render Alive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render root
+        run: curl --fail --silent --show-error https://lotpulse-server.onrender.com/ > /dev/null
+
+      - name: Ping webhook route
+        run: curl --fail --silent --show-error -X POST https://lotpulse-server.onrender.com/telegram/webhook -H "Content-Type: application/json" -d '{}' > /dev/null
