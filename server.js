@@ -17,6 +17,10 @@ app.get("/", (req, res) => {
 });
 
 async function sendTelegramMessage(chatId, text) {
+  if (!TELEGRAM_BOT_TOKEN) {
+    throw new Error("TELEGRAM_BOT_TOKEN is not set");
+  }
+
   const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
 
   const response = await fetch(url, {
@@ -30,7 +34,14 @@ async function sendTelegramMessage(chatId, text) {
     })
   });
 
-  const data = await response.json();
+  const rawText = await response.text();
+
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Telegram did not return JSON. Raw response: ${rawText.slice(0, 300)}`);
+  }
 
   if (!data.ok) {
     throw new Error(data.description || "Telegram send failed");
@@ -44,21 +55,28 @@ async function upsertUserToSheet({ telegram_user_id, telegram_username, display_
     throw new Error("SHEET_WEBAPP_URL is not set");
   }
 
-  const response = await fetch(SHEET_WEBAPP_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      action: "upsert_user",
-      telegram_user_id,
-      telegram_username,
-      display_name,
-      now: new Date().toISOString()
-    })
+  const url = new URL(SHEET_WEBAPP_URL);
+  url.searchParams.set("action", "upsert_user");
+  url.searchParams.set("telegram_user_id", telegram_user_id);
+  url.searchParams.set("telegram_username", telegram_username || "");
+  url.searchParams.set("display_name", display_name || "");
+  url.searchParams.set("now", new Date().toISOString());
+
+  const response = await fetch(url.toString(), {
+    method: "GET",
+    redirect: "follow"
   });
 
-  const data = await response.json();
+  const rawText = await response.text();
+  console.log("Apps Script response status:", response.status);
+  console.log("Apps Script response body:", rawText);
+
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Apps Script did not return JSON. Raw response: ${rawText.slice(0, 300)}`);
+  }
 
   if (!data.ok) {
     throw new Error(data.error || "Failed to upsert user in sheet");
@@ -85,10 +103,12 @@ app.post("/telegram/webhook", async (req, res) => {
       telegram_username ||
       `User ${telegram_user_id}`;
 
-    await upsertUserToSheet({
+    upsertUserToSheet({
       telegram_user_id,
       telegram_username,
       display_name
+    }).catch((error) => {
+      console.error("Sheet upsert failed:", error);
     });
 
     if (text.startsWith("/start")) {
